@@ -206,23 +206,28 @@
       .finally(function () { if (!done) requestAnimationFrame(function () { loopNative(detector); }); });
   }
 
-  // ── 루프 B: ZXing 수동 캡처 ─────────────────────────────────
-  //  decodeFromVideoDevice(내부 canvas 의존)를 쓰지 않고, 우리가 직접 캔버스에 그린 뒤
-  //  decodeFromCanvas를 호출한다. 프레임 추출 실패 시 진단 수치로 드러난다.
+  // ── 루프 B: ZXing 수동 프레임 디코딩 ────────────────────────
+  //  ⚠ decodeFromCanvas는 ZXing 0.21.3에 존재하지 않는다(v2 실측: TypeError).
+  //     실제 API는 reader.decode(mediaElement) — video 요소를 직접 받아
+  //     내부에서 캔버스 처리 후 동기 디코딩한다(BrowserCodeReader.decode).
+  //  decodeFromVideoDevice(내부 루프)에 맡기지 않고 우리가 루프를 돌리는 이유:
+  //     프레임 추출 실패를 진단 수치(비디오 크기·평균밝기)로 관측하기 위함.
   function loopZxing(reader) {
     if (done) return;
-    if (grabFrame()) {
+    grabFrame();          // 진단 수치 갱신(비디오 크기·평균밝기). 디코딩엔 미사용.
+    if (vidW && vidH) {
       frames++;
       try {
-        var r = reader.decodeFromCanvas(canvas);   // 동기 호출. 못 찾으면 예외.
+        var r = reader.decode(video);   // 동기. 코드 없으면 NotFoundException.
         if (r) handle(r.getText ? r.getText() : r.text);
       } catch (e) {
-        // NotFoundException = 이 프레임엔 코드 없음. 정상이므로 기록만 하지 않는다.
-        if (e && e.name && e.name !== 'NotFoundException') lastErr = e.name + ': ' + (e.message || '');
+        // NotFoundException = "이 프레임엔 코드 없음" — 정상이므로 기록하지 않는다.
+        var n = (e && e.name) || '';
+        if (n && n !== 'NotFoundException') lastErr = n + ': ' + ((e && e.message) || '');
       }
     }
-    // 매 프레임 디코딩은 과부하 → 약 100ms 간격으로 제한.
-    setTimeout(function () { if (!done) loopZxing(reader); }, 100);
+    // 매 프레임 디코딩은 과부하 → 약 120ms 간격.
+    setTimeout(function () { if (!done) loopZxing(reader); }, 120);
   }
 
   function start() {
