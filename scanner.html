@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>RMS S/N 스캐너</title>
 <!--
-  RMS 외부 스캐너 페이지 (GitHub Pages 호스팅)  ─ v5 (검증 완료 · 진단은 ?debug=1)
+  RMS 외부 스캐너 페이지 (GitHub Pages 호스팅)  ─ v6 (연속 모드 추가 · 진단은 ?debug=1)
   ─────────────────────────────────────────────────────────────
   왜 외부에 두는가:
     GAS 웹앱은 샌드박스 iframe이라 구글이 camera 권한을 제거했다(2026-02~).
@@ -53,6 +53,14 @@
     font-size: 16px; word-break: break-all; -webkit-user-select: all; user-select: all;
   }
   #manual .hint { margin-top: 6px; font-size: 12px; color: #9ca3af; }
+  /* 연속 모드: 중복/미등록 확인 프롬프트 — 사용자는 이 창에 있으므로 여기서 묻는다 */
+  #prompt { display: none; margin-top: 8px; background: #1f2937; border-radius: 10px; padding: 12px; }
+  #prompt .ptext { font-size: 14px; line-height: 1.5; margin-bottom: 10px; }
+  #prompt .pbtns { display: flex; gap: 8px; justify-content: center; }
+  #prompt button { border: 0; border-radius: 8px; padding: 10px 14px; font-size: 14px; font-weight: 700; cursor: pointer; }
+  #pForce { background: #d97706; color: #fff; }
+  #pOk    { background: #374151; color: #fff; }
+  #ack { margin-top: 6px; font-size: 12px; color: #9ca3af; min-height: 1em; }
   /* 진단 패널 — 기본 숨김. ?debug=1 로 열면 표시(타기기 문제 추적용).
      v2~v4에서 무반응 원인(decodeFromCanvas 부재, 초점·크기 문제)을 이 패널로 확정했다. */
   #diag { display: none; }
@@ -78,6 +86,14 @@
 
 <footer>
   <div id="msg" class="muted">카메라 여는 중…</div>
+  <div id="prompt">
+    <div class="ptext" id="promptText"></div>
+    <div class="pbtns">
+      <button id="pForce" type="button">무시하고 등록</button>
+      <button id="pOk" type="button">확인</button>
+    </div>
+  </div>
+  <div id="ack"></div>
   <div id="manual">
     <code id="manualText"></code>
     <div class="hint">자동 입력이 되지 않았습니다. 위 값이 클립보드에 복사되었습니다 —
@@ -98,7 +114,25 @@
   var manualText = document.getElementById('manualText');
   var diagEl     = document.getElementById('diag');
 
-  var parentOrigin = new URLSearchParams(location.search).get('origin') || '';
+  var qs = new URLSearchParams(location.search);
+  var parentOrigin = qs.get('origin') || '';
+
+  // ── 연속(멀티) 모드 — WADE가 ?mode=multi&label=… 로 연다 ──
+  //  단일 모드: 첫 판독 → 부모 회신 → 창 닫힘 (기존 동작 그대로)
+  //  연속 모드: 판독마다 부모로 전송하고 창 유지 → 다량 자산 일괄 이력용.
+  //    · 같은 값 4초 쿨다운: 한 QR 앞에서 프레임마다 중복 발사되는 것 방지
+  //    · 세션 내 재스캔: [무시하고 등록]/[확인] 프롬프트 (부모 대기 없이 이 창에서 처리 —
+  //      iOS에서 부모 PWA가 백그라운드 정지 상태여도 동작해야 하므로 자체 판정)
+  //    · 미등록 S/N: 부모가 시작 시 보내주는 S/N 목록(INIT)으로 이 창에서 즉시 판정.
+  //      INIT 미수신(부모 정지 등) 시엔 판정 불가 → 일단 전송, 부모가 권위 판정.
+  var multi      = qs.get('mode') === 'multi';
+  var multiLabel = qs.get('label') || '';
+  var sessionSent = {};      // 이 세션에서 이미 전송한 S/N
+  var lastSeen    = {};      // S/N → 마지막 목격 시각 (쿨다운용)
+  var knownSns    = null;    // 부모 INIT로 받은 등록 S/N 집합 (null=미수신)
+  var sentCount   = 0;
+  var seq         = 0;
+  var promptOpen  = false;   // 프롬프트 표시 중엔 새 판독 무시
 
   var stream   = null;
   var done     = false;
@@ -168,7 +202,28 @@
       show('MAC 주소를 읽었습니다 — S/N 바코드를 비춰 주세요.', 'muted');
       return;
     }
-    deliver(text);
+    if (!multi) { deliver(text); return; }   // 단일 모드: 기존 동작(회신 후 닫힘)
+
+    // ── 연속 모드 ──
+    var now = Date.now();
+    var seen = lastSeen[text] || 0;
+    lastSeen[text] = now;
+    if (now - seen < 4000) return;           // 같은 QR 앞 연사 방지(4초 쿨다운)
+    if (promptOpen) return;                  // 프롬프트 응답 대기 중엔 새 판독 무시
+
+    if (sessionSent[text]) {
+      // 세션 내 재스캔 — 사용자가 있는 이 창에서 즉시 묻는다.
+      openPrompt('이미 처리한 S/N입니다: ' + text + '\n한 번 더 이력을 남길까요?', true,
+        function () { sendMulti(text, true); });
+      return;
+    }
+    if (knownSns && !knownSns[text.toUpperCase()]) {
+      // 미등록 — 저장하지 않는다. 부모 패널에도 알려 [자산 등록] 진입점을 남긴다.
+      try { window.opener.postMessage({ type: 'RMS_SN_UNREG', sn: text }, parentOrigin); } catch (e) {}
+      openPrompt('미등록 S/N입니다: ' + text + '\n저장하지 않았습니다 — WADE 자산 목록의 연속 스캔 패널에서 [자산 등록]으로 먼저 등록한 뒤 다시 스캔하세요.', false);
+      return;
+    }
+    sendMulti(text, false);
   }
 
   // 현재 video 프레임을 canvas에 그린다. 성공하면 true.
@@ -307,6 +362,61 @@
         show('카메라를 시작하지 못했습니다: ' + ((e && e.message) || e), 'err');
       }
     });
+  }
+
+  // 연속 모드 초기화: 제목 표시 + 부모 핸드셰이크
+  if (multi) {
+    document.querySelector('header span').textContent =
+      'S/N 연속 스캔' + (multiLabel ? ' — ' + multiLabel : '');
+    if (window.opener && parentOrigin) {
+      // READY → 부모가 INIT(등록 S/N 목록)으로 응답. 부모가 정지 상태면 안 올 수 있음(허용).
+      try { window.opener.postMessage({ type: 'RMS_SCAN_READY' }, parentOrigin); } catch (e) {}
+    } else {
+      show('연속 모드는 WADE 앱에서 열어야 합니다 — 판독값을 받을 창이 없습니다.', 'err');
+    }
+    window.addEventListener('message', function (ev) {
+      if (ev.origin !== parentOrigin) return;
+      var d = ev.data || {};
+      if (d.type === 'RMS_SCAN_INIT' && d.sns && d.sns.length) {
+        knownSns = {};
+        for (var i = 0; i < d.sns.length; i++) knownSns[String(d.sns[i]).trim().toUpperCase()] = 1;
+      } else if (d.type === 'RMS_SCAN_ACK') {
+        // 부모의 처리 결과(성공/실패) 라이브 표시 — 부모가 깨어 있을 때만 도착(베스트 에포트)
+        document.getElementById('ack').textContent =
+          (d.ok ? '저장됨: ' : '실패: ') + (d.sn || '') + (d.message ? ' — ' + d.message : '');
+        document.getElementById('ack').style.color = d.ok ? '#34d399' : '#fda4af';
+      }
+    });
+  }
+
+  // ── 프롬프트 (연속 모드 전용) ──
+  var _promptForceCb = null;
+  function openPrompt(text, showForce, forceCb) {
+    promptOpen = true;
+    _promptForceCb = forceCb || null;
+    document.getElementById('promptText').textContent = text;
+    document.getElementById('pForce').style.display = showForce ? '' : 'none';
+    document.getElementById('prompt').style.display = 'block';
+  }
+  function closePrompt() {
+    promptOpen = false; _promptForceCb = null;
+    document.getElementById('prompt').style.display = 'none';
+  }
+  document.getElementById('pForce').addEventListener('click', function () {
+    var cb = _promptForceCb; closePrompt(); if (cb) cb();
+  });
+  document.getElementById('pOk').addEventListener('click', closePrompt);
+
+  // 연속 모드 전송: 창을 닫지 않고 계속 스캔.
+  function sendMulti(text, force) {
+    seq++;
+    try {
+      window.opener.postMessage({ type: 'RMS_SN_SCAN', sn: text, mode: 'multi', force: !!force, seq: seq }, parentOrigin);
+    } catch (e) { show('전송 실패 — WADE 창이 닫혔을 수 있습니다.', 'err'); return; }
+    sessionSent[text] = 1;
+    sentCount++;
+    if (navigator.vibrate) { try { navigator.vibrate(80); } catch (e) {} }
+    show('✔ ' + sentCount + '건째 전송: ' + text + ' — 계속 스캔하세요.', 'ok');
   }
 
   document.getElementById('closeBtn').addEventListener('click', function () {
