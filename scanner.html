@@ -5,28 +5,26 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>RMS S/N 스캐너</title>
 <!--
-  RMS 외부 스캐너 페이지 (GitHub Pages 호스팅)
+  RMS 외부 스캐너 페이지 (GitHub Pages 호스팅)  ─ v2 (진단 모드 포함)
   ─────────────────────────────────────────────────────────────
   왜 외부에 두는가:
-    Google Apps Script 웹앱은 샌드박스 iframe에서 서빙되며, 2026-02경부터
-    구글이 camera 권한을 제거해 getUserMedia(실시간 카메라)가 차단된다.
-    구글 공식 우회 = "카메라 기능을 외부 도메인에 호스팅 → window.open →
-    postMessage로 부모(GAS 웹앱)에 회신". 이 파일이 그 외부 페이지다.
+    GAS 웹앱은 샌드박스 iframe이라 구글이 camera 권한을 제거했다(2026-02~).
+    공식 우회 = 카메라 페이지를 외부 도메인에 두고 window.open → postMessage 회신.
 
-  이 페이지가 하는 일:
-    1) 후면 카메라로 QR/1D 바코드 연속 판독 (ZXing)
-    2) 판독값을 부모 창(GAS 웹앱)에 postMessage로 되돌려줌
-    3) postMessage 채널이 죽은 환경(iOS PWA 등) 대비 → 클립보드 복사 + 수동 표시
+  v1에서 무엇이 문제였나 (실측):
+    카메라 영상은 정상 표시되는데, 크고 선명한 QR을 정면으로 비춰도 무반응.
+    → 대상 문제가 아니라 "판독기가 프레임 픽셀을 못 받고 있다"는 뜻.
+    ZXing의 decodeFromVideoDevice는 내부적으로 video→canvas 그리기에 의존하는데,
+    iOS Safari에서 이 경로가 빈 프레임을 주는 사례가 있다.
 
-  이 페이지가 하지 않는 일:
-    - 시트 접근 없음. 네트워크 전송 없음. 비밀값 없음.
-    - 판독된 문자열은 오직 부모 창으로만 전달되고 서버로 나가지 않는다.
-    → 저장소가 Public이어도 무해한 이유.
-
-  MAC 필터:
-    Brother 라벨엔 S/N 바코드 1개 + MAC 주소 바코드 2개(WLAN/LAN)가 함께
-    인쇄된다. 실측 결과 3개 모두 판독됨. 구분자 없는 12자리 hex는 MAC으로
-    보고 건너뛰며 계속 스캔한다(연속 스캔이라 사용자가 눈치채지 못하고 지나감).
+  v2의 구조:
+    1) BarcodeDetector (브라우저 네이티브, iOS 17+ / Android Chrome) 를 1순위로 사용.
+       → 브라우저가 video 요소를 직접 처리하므로 canvas 경유 문제를 우회.
+    2) 없으면 ZXing으로 폴백하되, decodeFromVideoDevice에 맡기지 않고
+       requestAnimationFrame 루프에서 직접 canvas에 그려 decodeFromCanvas 호출.
+       (프레임 추출을 우리가 통제 → 실패 시 원인 관측 가능)
+    3) 화면 하단에 진단 정보 상시 표시 — 추측 대신 실측으로 원인을 좁힌다.
+       videoSize 0x0 이거나 avgLuma 0 이면 프레임 추출 실패가 원인으로 확정된다.
 -->
 <style>
   * { box-sizing: border-box; }
@@ -36,29 +34,31 @@
     -webkit-user-select: none; user-select: none;
   }
   body { display: flex; flex-direction: column; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
-  header {
-    flex: none; display: flex; align-items: center; justify-content: space-between;
-    padding: 12px 16px; font-weight: 700; font-size: 15px;
-  }
+  header { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; font-weight: 700; font-size: 15px; }
   #closeBtn { background: none; border: 0; color: #fff; font-size: 28px; line-height: 1; padding: 0 6px; cursor: pointer; }
   #stage { flex: 1; min-height: 0; position: relative; display: flex; align-items: center; justify-content: center; }
   video { max-width: 100%; max-height: 100%; }
-  /* 조준 프레임 — 라벨을 가운데 크게 두도록 유도(판독 성공률과 직결) */
   #frame {
     position: absolute; left: 8%; right: 8%; top: 50%; transform: translateY(-50%);
     aspect-ratio: 1.6 / 1; max-height: 45%;
     border: 2px solid #34d399; border-radius: 10px; pointer-events: none;
   }
-  footer { flex: none; padding: 12px 16px 18px; text-align: center; font-size: 13px; line-height: 1.5; }
+  footer { flex: none; padding: 10px 16px 16px; text-align: center; font-size: 13px; line-height: 1.5; }
   .ok { color: #34d399; font-weight: 700; }
   .err { color: #fda4af; }
   .muted { color: #9ca3af; }
-  #manual { display: none; margin-top: 10px; }
+  #manual { display: none; margin-top: 8px; }
   #manual code {
     display: block; background: #1f2937; color: #fff; padding: 10px; border-radius: 8px;
     font-size: 16px; word-break: break-all; -webkit-user-select: all; user-select: all;
   }
   #manual .hint { margin-top: 6px; font-size: 12px; color: #9ca3af; }
+  /* 진단 패널 — 원인 확정 후 제거 예정 */
+  #diag {
+    margin-top: 8px; font-size: 11px; color: #6b7280; font-family: ui-monospace, Menlo, monospace;
+    line-height: 1.6; text-align: left; background: #111827; border-radius: 8px; padding: 8px 10px;
+    white-space: pre-wrap; word-break: break-all;
+  }
 </style>
 </head>
 <body>
@@ -70,6 +70,7 @@
 
 <div id="stage">
   <video id="video" playsinline autoplay muted></video>
+  <canvas id="canvas" style="display:none"></canvas>
   <div id="frame"></div>
 </div>
 
@@ -80,6 +81,7 @@
     <div class="hint">자동 입력이 되지 않았습니다. 위 값이 클립보드에 복사되었습니다 —
       이 창을 닫고 S/N 칸에 붙여넣기 하세요.</div>
   </div>
+  <div id="diag">진단 대기…</div>
 </footer>
 
 <script src="https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js"></script>
@@ -88,38 +90,48 @@
   'use strict';
 
   var video      = document.getElementById('video');
+  var canvas     = document.getElementById('canvas');
   var msg        = document.getElementById('msg');
   var manual     = document.getElementById('manual');
   var manualText = document.getElementById('manualText');
+  var diagEl     = document.getElementById('diag');
 
-  // 부모(GAS 웹앱)가 ?origin= 으로 자기 origin을 알려준다.
-  // postMessage 대상 origin을 '*'로 열지 않기 위한 것 — 값이 없으면 회신하지 않고
-  // 클립보드 폴백만 쓴다(판독값이 엉뚱한 창으로 새는 것을 막음).
   var parentOrigin = new URLSearchParams(location.search).get('origin') || '';
 
-  var reader = null;
-  var done   = false;
+  var stream   = null;
+  var done     = false;
+  var engine   = '(미정)';
+  var frames   = 0;      // 판독 시도한 프레임 수
+  var lastErr  = '';
+  var vidW = 0, vidH = 0, avgLuma = -1;
 
   // ── MAC 주소 판별 ───────────────────────────────────────────
-  //  Brother 라벨 바코드: S/N + MAC(WLAN) + MAC(LAN).
-  //  MAC 바코드는 구분자 없는 12자리 hex로 인코딩됨(실측: BCF4D445C3A2, 94DDF8184941).
-  //  실제 S/N(E78947M3H153647 등)은 15자·알파벳 포함이라 충돌하지 않는다.
+  //  Brother 라벨엔 S/N + MAC(WLAN) + MAC(LAN) 바코드가 함께 인쇄됨(실측 3개 모두 판독).
+  //  MAC은 구분자 없는 12자리 hex(BCF4D445C3A2). 실제 S/N은 15자·알파벳 포함이라 충돌 없음.
   function isMacLike(s) {
     var t = String(s || '').trim().toUpperCase().replace(/[:\-\s]/g, '');
     return /^[0-9A-F]{12}$/.test(t);
   }
 
-  function show(text, cls) {
-    msg.className = cls || 'muted';
-    msg.textContent = text;
+  function show(text, cls) { msg.className = cls || 'muted'; msg.textContent = text; }
+
+  function renderDiag() {
+    diagEl.textContent =
+      '엔진: ' + engine + '\n' +
+      '비디오: ' + vidW + '×' + vidH + (vidW === 0 ? '  ← 0이면 프레임 추출 실패' : '') + '\n' +
+      '평균밝기: ' + (avgLuma < 0 ? '-' : avgLuma) + (avgLuma === 0 ? '  ← 0이면 빈 프레임' : '') + '\n' +
+      '판독시도: ' + frames + ' 프레임\n' +
+      'BarcodeDetector: ' + ('BarcodeDetector' in window ? '지원' : '미지원') + '\n' +
+      'ZXing: ' + (window.ZXing ? '로드됨' : '로드실패') +
+      (lastErr ? '\n최근오류: ' + lastErr : '');
   }
+  setInterval(renderDiag, 500);
 
   function stopCamera() {
-    try { if (reader) reader.reset(); } catch (e) {}   // 스트림·카메라 해제
-    reader = null;
+    try { if (stream) stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+    stream = null;
   }
 
-  // 판독 성공 처리: 부모에 회신 → 창 닫기. 실패 시 클립보드 폴백.
   function deliver(text) {
     if (done) return;
     done = true;
@@ -129,21 +141,12 @@
 
     var sent = false;
     if (parentOrigin && window.opener) {
-      try {
-        window.opener.postMessage({ type: 'RMS_SN_SCAN', sn: text }, parentOrigin);
-        sent = true;
-      } catch (e) { sent = false; }
+      try { window.opener.postMessage({ type: 'RMS_SN_SCAN', sn: text }, parentOrigin); sent = true; }
+      catch (e) { sent = false; }
     }
+    if (sent) { setTimeout(function () { try { window.close(); } catch (e) {} }, 600); return; }
 
-    if (sent) {
-      // 부모가 값을 받았다. 창을 닫는다.
-      // (부모가 못 받았어도 이 창은 닫히므로, 부모 쪽에서 "수신 없음" 안내를 띄운다.)
-      setTimeout(function () { try { window.close(); } catch (e) {} }, 600);
-      return;
-    }
-
-    // ── 폴백: opener 채널이 없는 환경(iOS 홈화면 PWA 등) ──
-    //  값을 클립보드에 복사하고 화면에도 크게 띄운다. 사용자가 창을 닫고 붙여넣으면 된다.
+    // 폴백: opener 채널 없음(직접 접속 / iOS PWA 등) → 클립보드 + 화면 표시
     manualText.textContent = text;
     manual.style.display = 'block';
     show('판독됨 — 자동 입력 채널이 없어 클립보드에 복사합니다.', 'ok');
@@ -152,38 +155,112 @@
     }
   }
 
+  // 판독값 처리: MAC이면 무시하고 계속 스캔.
+  function handle(text) {
+    text = String(text || '').trim();
+    if (!text || done) return;
+    if (isMacLike(text)) {
+      show('MAC 주소를 읽었습니다 — S/N 바코드를 비춰 주세요.', 'muted');
+      return;
+    }
+    deliver(text);
+  }
+
+  // 현재 video 프레임을 canvas에 그린다. 성공하면 true.
+  //  여기서 vidW/vidH/avgLuma를 실측 기록 → 무반응 원인을 눈으로 확인 가능.
+  function grabFrame() {
+    vidW = video.videoWidth || 0;
+    vidH = video.videoHeight || 0;
+    if (!vidW || !vidH) return false;
+    canvas.width = vidW; canvas.height = vidH;
+    var ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, 0, 0, vidW, vidH);
+    // 중앙 일부만 샘플링해 평균 밝기 계산(빈 프레임=0 판정용). 비용 최소화.
+    try {
+      var d = ctx.getImageData(Math.floor(vidW / 2) - 20, Math.floor(vidH / 2) - 20, 40, 40).data;
+      var s = 0;
+      for (var i = 0; i < d.length; i += 4) s += d[i];
+      avgLuma = Math.round(s / (d.length / 4));
+    } catch (e) { avgLuma = -1; lastErr = 'getImageData: ' + e.message; }
+    return true;
+  }
+
+  // ── 루프 A: BarcodeDetector (네이티브) ──────────────────────
+  //  브라우저가 video를 직접 처리 → canvas 경유 실패 위험 없음. iOS 17+/Chrome 지원.
+  function loopNative(detector) {
+    if (done) return;
+    frames++;
+    detector.detect(video)
+      .then(function (codes) {
+        grabFrame();   // 진단 수치 갱신용(판독엔 미사용)
+        if (codes && codes.length) {
+          // 여러 개 잡히면 MAC이 아닌 첫 값을 고른다(라벨에 S/N+MAC 공존).
+          for (var i = 0; i < codes.length; i++) {
+            var v = String(codes[i].rawValue || '').trim();
+            if (v && !isMacLike(v)) { deliver(v); return; }
+          }
+          handle(codes[0].rawValue);
+        }
+      })
+      .catch(function (e) { lastErr = 'detect: ' + (e.message || e); })
+      .finally(function () { if (!done) requestAnimationFrame(function () { loopNative(detector); }); });
+  }
+
+  // ── 루프 B: ZXing 수동 캡처 ─────────────────────────────────
+  //  decodeFromVideoDevice(내부 canvas 의존)를 쓰지 않고, 우리가 직접 캔버스에 그린 뒤
+  //  decodeFromCanvas를 호출한다. 프레임 추출 실패 시 진단 수치로 드러난다.
+  function loopZxing(reader) {
+    if (done) return;
+    if (grabFrame()) {
+      frames++;
+      try {
+        var r = reader.decodeFromCanvas(canvas);   // 동기 호출. 못 찾으면 예외.
+        if (r) handle(r.getText ? r.getText() : r.text);
+      } catch (e) {
+        // NotFoundException = 이 프레임엔 코드 없음. 정상이므로 기록만 하지 않는다.
+        if (e && e.name && e.name !== 'NotFoundException') lastErr = e.name + ': ' + (e.message || '');
+      }
+    }
+    // 매 프레임 디코딩은 과부하 → 약 100ms 간격으로 제한.
+    setTimeout(function () { if (!done) loopZxing(reader); }, 100);
+  }
+
   function start() {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      show('이 브라우저는 카메라를 지원하지 않습니다.', 'err');
-      return;
+      show('이 브라우저는 카메라를 지원하지 않습니다.', 'err'); return;
     }
-    if (!window.ZXing) {
-      show('판독 라이브러리를 불러오지 못했습니다(네트워크 확인).', 'err');
-      return;
-    }
-
-    // TRY_HARDER: 흐린 사진·저품질 프레임 대응(속도 대신 정확도).
-    var hints = new Map();
-    hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
-    reader = new ZXing.BrowserMultiFormatReader(hints);
-
-    // undefined = 기본(후면 우선) 카메라. 프레임마다 판독, 성공 시 콜백.
-    reader.decodeFromVideoDevice(undefined, video, function (result, err) {
-      if (!result || done) return;   // err(NotFoundException) = "이 프레임엔 코드 없음", 정상.
-      var text = String(result.getText ? result.getText() : (result.text || '')).trim();
-      if (!text) return;
-      if (isMacLike(text)) {
-        // MAC 바코드를 읽었다. S/N이 아니므로 무시하고 계속 스캔.
-        show('MAC 주소를 읽었습니다 — S/N 바코드(위쪽)를 비춰 주세요.', 'muted');
-        return;
+    // 후면 카메라 + 가능한 한 높은 해상도(1D 바코드는 해상도가 성패를 가른다).
+    navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+    })
+    .then(function (s) {
+      stream = s;
+      video.srcObject = s;
+      return video.play();
+    })
+    .then(function () {
+      show('QR 또는 바코드를 프레임 안에 비추세요.', 'muted');
+      if ('BarcodeDetector' in window) {
+        engine = 'BarcodeDetector(네이티브)';
+        var det = new window.BarcodeDetector({
+          formats: ['qr_code', 'code_39', 'code_128', 'ean_13', 'ean_8', 'code_93', 'itf', 'data_matrix']
+        });
+        loopNative(det);
+      } else if (window.ZXing) {
+        engine = 'ZXing(수동캡처)';
+        var hints = new Map();
+        hints.set(ZXing.DecodeHintType.TRY_HARDER, true);
+        loopZxing(new ZXing.BrowserMultiFormatReader(hints));
+      } else {
+        show('판독 엔진을 사용할 수 없습니다.', 'err');
       }
-      deliver(text);
-    }).then(function () {
-      if (!done) show('QR 또는 바코드를 프레임 안에 비추세요.', 'muted');
-    }).catch(function (e) {
+    })
+    .catch(function (e) {
       var name = (e && e.name) || '';
+      lastErr = name + ': ' + ((e && e.message) || e);
       if (name === 'NotAllowedError' || name === 'SecurityError') {
-        show('카메라 권한이 거부되었습니다. 브라우저 주소창의 카메라 아이콘에서 허용해 주세요.', 'err');
+        show('카메라 권한이 거부되었습니다. 주소창의 카메라 아이콘에서 허용해 주세요.', 'err');
       } else if (name === 'NotFoundError' || name === 'OverconstrainedError') {
         show('사용할 카메라를 찾지 못했습니다.', 'err');
       } else {
@@ -193,12 +270,10 @@
   }
 
   document.getElementById('closeBtn').addEventListener('click', function () {
-    stopCamera();
+    done = true; stopCamera();
     try { window.close(); } catch (e) {}
   });
-
-  // 창이 닫히거나 백그라운드로 갈 때 카메라 확실히 해제(배터리·프라이버시).
-  window.addEventListener('pagehide', stopCamera);
+  window.addEventListener('pagehide', function () { done = true; stopCamera(); });
 
   start();
 })();
