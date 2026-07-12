@@ -206,28 +206,58 @@
       .finally(function () { if (!done) requestAnimationFrame(function () { loopNative(detector); }); });
   }
 
-  // ── 루프 B: ZXing 수동 프레임 디코딩 ────────────────────────
-  //  ⚠ decodeFromCanvas는 ZXing 0.21.3에 존재하지 않는다(v2 실측: TypeError).
-  //     실제 API는 reader.decode(mediaElement) — video 요소를 직접 받아
-  //     내부에서 캔버스 처리 후 동기 디코딩한다(BrowserCodeReader.decode).
-  //  decodeFromVideoDevice(내부 루프)에 맡기지 않고 우리가 루프를 돌리는 이유:
-  //     프레임 추출 실패를 진단 수치(비디오 크기·평균밝기)로 관측하기 위함.
+  // ── 루프 B: ZXing 수동 프레임 디코딩 (2단 시도) ─────────────
+  //  v2 실측: decodeFromCanvas는 0.21.3에 없음(TypeError). v3 실측: 전체 프레임
+  //  판독만으로는 실물 라벨도 실패 — ① 근접 초점 불량, ② 프레임 내 코드가 작음.
+  //  처방(📷 사진 판독에서 검증된 기법의 라이브 적용):
+  //    시도 A: 전체 프레임 판독 (코드가 큼직할 때 최단 경로)
+  //    시도 B: 초록 프레임 영역만 잘라 2배 확대 후 판독 (작은 코드의 모듈 해상도 확보)
+  //  canvas는 decode()가 안 받으므로(HTMLVisualMediaElement=video|img 확인)
+  //  저수준 경로 사용: HTMLCanvasElementLuminanceSource → HybridBinarizer
+  //  → BinaryBitmap → reader.decodeBitmap. 세 클래스 모두 UMD 노출 확인됨.
+  var cropCanvas = document.createElement('canvas');
+
+  function _decodeCanvas(reader, cv) {
+    var lum = new ZXing.HTMLCanvasElementLuminanceSource(cv);
+    var bmp = new ZXing.BinaryBitmap(new ZXing.HybridBinarizer(lum));
+    return reader.decodeBitmap(bmp);   // 코드 없으면 NotFoundException throw
+  }
+
+  function _isNotFound(e) {
+    // 압축 번들에서 e.name이 'N' 등으로 축약됨(v3 실측) → 메시지로 판별.
+    var m = String((e && e.message) || '');
+    return m.indexOf('MultiFormat Readers') >= 0 || (e && e.name === 'NotFoundException');
+  }
+
   function loopZxing(reader) {
     if (done) return;
-    grabFrame();          // 진단 수치 갱신(비디오 크기·평균밝기). 디코딩엔 미사용.
-    if (vidW && vidH) {
+    if (grabFrame()) {           // 전체 프레임을 canvas에 확보 + 진단 수치 갱신
       frames++;
-      try {
-        var r = reader.decode(video);   // 동기. 코드 없으면 NotFoundException.
-        if (r) handle(r.getText ? r.getText() : r.text);
-      } catch (e) {
-        // NotFoundException = "이 프레임엔 코드 없음" — 정상이므로 기록하지 않는다.
-        var n = (e && e.name) || '';
-        if (n && n !== 'NotFoundException') lastErr = n + ': ' + ((e && e.message) || '');
+      var hit = null;
+      // 시도 A: 전체 프레임
+      try { hit = _decodeCanvas(reader, canvas); }
+      catch (e) { if (!_isNotFound(e)) lastErr = 'A:' + ((e && e.message) || e); }
+      // 시도 B: 초록 프레임 영역(중앙 가로 84%, 1.6:1 밴드) 크롭 → 2배 확대
+      if (!hit) {
+        try {
+          var cw = Math.round(vidW * 0.84);
+          var ch = Math.min(Math.round(cw / 1.6), vidH);
+          var sx = Math.round((vidW - cw) / 2);
+          var sy = Math.round((vidH - ch) / 2);
+          cropCanvas.width = cw * 2; cropCanvas.height = ch * 2;
+          cropCanvas.getContext('2d', { willReadFrequently: true })
+            .drawImage(canvas, sx, sy, cw, ch, 0, 0, cw * 2, ch * 2);
+          hit = _decodeCanvas(reader, cropCanvas);
+        } catch (e2) { if (!_isNotFound(e2)) lastErr = 'B:' + ((e2 && e2.message) || e2); }
+      }
+      if (hit) handle(hit.getText ? hit.getText() : hit.text);
+      // 초점 팁: 한동안 못 읽으면 안내(근접 초점 불량이 흔한 원인 — v3 실측).
+      if (!hit && !done && frames === 40) {
+        show('안 읽히면 15~20cm쯤 떨어져 초점을 맞춰 보세요. 코드는 프레임에 크게.', 'muted');
       }
     }
-    // 매 프레임 디코딩은 과부하 → 약 120ms 간격.
-    setTimeout(function () { if (!done) loopZxing(reader); }, 120);
+    // 2단 시도는 프레임당 비용이 큼 → 약 250ms 간격.
+    setTimeout(function () { if (!done) loopZxing(reader); }, 250);
   }
 
   function start() {
