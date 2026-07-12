@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>RMS S/N 스캐너</title>
 <!--
-  RMS 외부 스캐너 페이지 (GitHub Pages 호스팅)  ─ v7 (형식 화이트리스트·전송 버퍼·닫기 안내)
+  RMS 외부 스캐너 페이지 (GitHub Pages 호스팅)  ─ v8 (once 단발 반복 모드 — iOS용)
   ─────────────────────────────────────────────────────────────
   왜 외부에 두는가:
     GAS 웹앱은 샌드박스 iframe이라 구글이 camera 권한을 제거했다(2026-02~).
@@ -130,6 +130,8 @@
   //    · 미등록 S/N: 부모가 시작 시 보내주는 S/N 목록(INIT)으로 이 창에서 즉시 판정.
   //      INIT 미수신(부모 정지 등) 시엔 판정 불가 → 일단 전송, 부모가 권위 판정.
   var multi      = qs.get('mode') === 'multi';
+  var once       = qs.get('once') === '1';   // 1건 전송 후 창 닫기(iOS: WADE가 백그라운드에서
+                                             // 정지·종료되어 장시간 연속이 불안정 — 실측 확정)
   var multiLabel = qs.get('label') || '';
   var sessionSent = {};      // 이 세션에서 이미 전송한 S/N
   var lastSeen    = {};      // S/N → 마지막 목격 시각 (쿨다운용)
@@ -455,6 +457,14 @@
     if (navigator.vibrate) { try { navigator.vibrate(80); } catch (e) {} }
     try {
       _tryPost({ sn: text, force: force });
+      if (once) {
+        // 단발 반복 모드: 전송 즉시 닫는다(단일 모드에서 검증된 경로).
+        // WADE가 전면으로 돌아와 저장을 처리하고, [다음 스캔]으로 재개.
+        done = true;
+        show('✔ 전송: ' + text + ' — WADE에서 [다음 스캔]을 눌러 계속하세요.', 'ok');
+        setTimeout(function () { try { window.close(); } catch (e2) {} }, 500);
+        return;
+      }
       show('✔ ' + sentCount + '건째 전송: ' + text + ' — 계속 스캔하세요.', 'ok');
     } catch (e) {
       pending.push({ sn: text, force: force });
