@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>RMS S/N 스캐너</title>
 <!--
-  RMS 외부 스캐너 페이지 (GitHub Pages 호스팅)  ─ v2 (진단 모드 포함)
+  RMS 외부 스캐너 페이지 (GitHub Pages 호스팅)  ─ v5 (검증 완료 · 진단은 ?debug=1)
   ─────────────────────────────────────────────────────────────
   왜 외부에 두는가:
     GAS 웹앱은 샌드박스 iframe이라 구글이 camera 권한을 제거했다(2026-02~).
@@ -53,8 +53,10 @@
     font-size: 16px; word-break: break-all; -webkit-user-select: all; user-select: all;
   }
   #manual .hint { margin-top: 6px; font-size: 12px; color: #9ca3af; }
-  /* 진단 패널 — 원인 확정 후 제거 예정 */
-  #diag {
+  /* 진단 패널 — 기본 숨김. ?debug=1 로 열면 표시(타기기 문제 추적용).
+     v2~v4에서 무반응 원인(decodeFromCanvas 부재, 초점·크기 문제)을 이 패널로 확정했다. */
+  #diag { display: none; }
+  body.debug #diag {
     margin-top: 8px; font-size: 11px; color: #6b7280; font-family: ui-monospace, Menlo, monospace;
     line-height: 1.6; text-align: left; background: #111827; border-radius: 8px; padding: 8px 10px;
     white-space: pre-wrap; word-break: break-all;
@@ -125,7 +127,10 @@
       'ZXing: ' + (window.ZXing ? '로드됨' : '로드실패') +
       (lastErr ? '\n최근오류: ' + lastErr : '');
   }
-  setInterval(renderDiag, 500);
+  if (new URLSearchParams(location.search).get('debug') === '1') {
+    document.body.classList.add('debug');
+    setInterval(renderDiag, 500);
+  }
 
   function stopCamera() {
     try { if (stream) stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
